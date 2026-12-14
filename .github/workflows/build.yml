@@ -75,13 +75,11 @@ jobs:
           import android.content.Intent
           import android.content.IntentFilter
           import android.graphics.Path
-          import android.graphics.Rect
           import android.os.Build
           import android.os.Handler
           import android.os.Looper
           import android.os.SystemClock
           import android.view.accessibility.AccessibilityEvent
-          import android.view.accessibility.AccessibilityNodeInfo
           
           class IntervalService : AccessibilityService() {
               companion object {
@@ -113,14 +111,15 @@ jobs:
               override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
               override fun onInterrupt() {}
           
-              fun startRun(intervalMs: Long, total: Int, delayMs: Long, fx: Float, fy: Float) {
+              /** x and y are screen pixels, exactly as shown by Developer options > Pointer location. */
+              fun startRun(intervalMs: Long, total: Int, delayMs: Long, x: Float, y: Float) {
                   stopRun()
                   running = true; taps = 0
                   val t0 = SystemClock.elapsedRealtime() + delayMs
                   lateinit var tick: Runnable
                   tick = Runnable {
                       if (!running) return@Runnable
-                      if (tap(fx, fy)) taps++
+                      if (tap(x, y)) taps++
                       notifyState(total)
                       val n = taps
                       if (total > 0 && n >= total) { stopRun(); return@Runnable }
@@ -153,33 +152,14 @@ jobs:
                   nm.notify(1, n)
               }
           
-              /** Taps the shutter. Returns false if the camera app isn't in front. */
-              private fun tap(fx: Float, fy: Float): Boolean {
-                  val root = rootInActiveWindow ?: return false
-                  if (root.packageName == packageName) return false
-                  val dm = resources.displayMetrics
-                  var x = fx * dm.widthPixels
-                  var y = fy * dm.heightPixels
-                  findShutter(root)?.let {
-                      val r = Rect(); it.getBoundsInScreen(r)
-                      x = r.exactCenterX(); y = r.exactCenterY()
-                  }
+              /** Taps the given pixel. Returns false if our own app is in front. */
+              private fun tap(x: Float, y: Float): Boolean {
+                  val root = rootInActiveWindow
+                  if (root != null && root.packageName == packageName) return false
                   val p = Path().apply { moveTo(x, y) }
                   val g = GestureDescription.Builder()
                       .addStroke(GestureDescription.StrokeDescription(p, 0, 60)).build()
                   return dispatchGesture(g, null, null)
-              }
-          
-              private fun findShutter(n: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-                  val d = n.contentDescription?.toString()?.lowercase() ?: ""
-                  val id = n.viewIdResourceName?.lowercase() ?: ""
-                  if (n.isVisibleToUser && ("shutter" in id || "shutter" in d || "take photo" in d || "take picture" in d))
-                      return n
-                  for (i in 0 until n.childCount) {
-                      val c = n.getChild(i) ?: continue
-                      findShutter(c)?.let { return it }
-                  }
-                  return null
               }
           }
           
@@ -196,7 +176,6 @@ jobs:
           import android.provider.MediaStore
           import android.provider.Settings
           import android.text.InputType
-          import android.view.View
           import android.widget.*
           
           class MainActivity : Activity() {
@@ -210,12 +189,13 @@ jobs:
               override fun onCreate(b: Bundle?) {
                   super.onCreate(b)
                   if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  val dm = resources.displayMetrics
                   val root = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL; setPadding(48, 48, 48, 48); fitsSystemWindows = true
                   }
-                  root.addView(TextView(this).apply { text = "Intervalometer"; textSize = 26f })
+                  root.addView(TextView(this).apply { text = "Intervalometer v3"; textSize = 26f })
                   root.addView(TextView(this).apply {
-                      text = "Uses your phone's own camera app. Turn on the 'Intervalometer' accessibility service first."
+                      text = "Screen: ${dm.widthPixels} x ${dm.heightPixels} px. Turn on the 'Intervalometer' accessibility service first."
                       setPadding(0, 16, 0, 16)
                   })
                   root.addView(Button(this).apply {
@@ -225,14 +205,14 @@ jobs:
                   val interval = field(root, "Interval (seconds)", "5")
                   val total = field(root, "Number of shots (0 = until stopped)", "0")
                   val delay = field(root, "Start delay (seconds)", "6")
-                  val fx = field(root, "Shutter X position (% from left) - fallback only", "50")
-                  val fy = field(root, "Shutter Y position (% from top) - fallback only", "88")
+                  val fx = field(root, "Shutter X (pixels, from Pointer location)", "608")
+                  val fy = field(root, "Shutter Y (pixels, from Pointer location)", "2351")
                   root.addView(Button(this).apply {
                       text = "2. Open camera and start"
                       setOnClickListener {
                           val s = IntervalService.instance
                           if (s == null) {
-                              Toast.makeText(context, "Enable the service first", Toast.LENGTH_LONG).show()
+                              Toast.makeText(this@MainActivity, "Enable the service first", Toast.LENGTH_LONG).show()
                               startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                               return@setOnClickListener
                           }
@@ -241,7 +221,7 @@ jobs:
                               (d(interval, 5.0).coerceAtLeast(1.0) * 1000).toLong(),
                               d(total, 0.0).toInt(),
                               (d(delay, 6.0) * 1000).toLong(),
-                              (d(fx, 50.0) / 100).toFloat(), (d(fy, 88.0) / 100).toFloat())
+                              d(fx, 608.0).toFloat(), d(fy, 2351.0).toFloat())
                           startActivity(Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
                               .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                       }
@@ -253,8 +233,6 @@ jobs:
                   setContentView(ScrollView(this).apply { addView(root) })
               }
           }
-          
-          private val View.context get() = getContext()
           
           EOF_SRC
           mkdir -p $(dirname app/src/main/res/values/strings.xml)
