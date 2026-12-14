@@ -1,0 +1,310 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+      - name: Generate project
+        run: |
+          mkdir -p $(dirname app/build.gradle.kts)
+          cat > app/build.gradle.kts <<'EOF_SRC'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.intervalometer"
+              compileSdk = 36
+              defaultConfig {
+                  applicationId = "com.example.intervalometer"
+                  minSdk = 26
+                  targetSdk = 36
+                  versionCode = 2
+                  versionName = "2.0"
+              }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          
+          EOF_SRC
+          mkdir -p $(dirname app/src/main/AndroidManifest.xml)
+          cat > app/src/main/AndroidManifest.xml <<'EOF_SRC'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <application android:label="Intervalometer" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".IntervalService" android:exported="false"
+                      android:label="Intervalometer"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          
+          EOF_SRC
+          mkdir -p $(dirname app/src/main/java/com/example/intervalometer/IntervalService.kt)
+          cat > app/src/main/java/com/example/intervalometer/IntervalService.kt <<'EOF_SRC'
+          package com.example.intervalometer
+          
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.graphics.Path
+          import android.graphics.Rect
+          import android.os.Build
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.SystemClock
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+          
+          class IntervalService : AccessibilityService() {
+              companion object {
+                  var instance: IntervalService? = null
+                  const val ACTION_STOP = "com.example.intervalometer.STOP"
+                  const val CHANNEL = "run"
+              }
+          
+              private val h = Handler(Looper.getMainLooper())
+              private var running = false
+              private var taps = 0
+              private val stopReceiver = object : BroadcastReceiver() {
+                  override fun onReceive(c: Context?, i: Intent?) { stopRun() }
+              }
+          
+              override fun onServiceConnected() {
+                  instance = this
+                  val f = IntentFilter(ACTION_STOP)
+                  if (Build.VERSION.SDK_INT >= 33) registerReceiver(stopReceiver, f, Context.RECEIVER_NOT_EXPORTED)
+                  else registerReceiver(stopReceiver, f)
+              }
+          
+              override fun onUnbind(intent: Intent?): Boolean {
+                  stopRun(); instance = null
+                  try { unregisterReceiver(stopReceiver) } catch (_: Exception) {}
+                  return super.onUnbind(intent)
+              }
+          
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+          
+              fun startRun(intervalMs: Long, total: Int, delayMs: Long, fx: Float, fy: Float) {
+                  stopRun()
+                  running = true; taps = 0
+                  val t0 = SystemClock.elapsedRealtime() + delayMs
+                  lateinit var tick: Runnable
+                  tick = Runnable {
+                      if (!running) return@Runnable
+                      if (tap(fx, fy)) taps++
+                      notifyState(total)
+                      val n = taps
+                      if (total > 0 && n >= total) { stopRun(); return@Runnable }
+                      // schedule against t0 (not the previous tap) so timing doesn't drift
+                      val next = t0 + (n + 1) * intervalMs - SystemClock.elapsedRealtime()
+                      h.postDelayed(tick, maxOf(next, 100L))
+                  }
+                  notifyState(total)
+                  h.postDelayed(tick, delayMs)
+              }
+          
+              fun stopRun() {
+                  running = false
+                  h.removeCallbacksAndMessages(null)
+                  (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).cancel(1)
+              }
+          
+              private fun notifyState(total: Int) {
+                  val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                  nm.createNotificationChannel(NotificationChannel(CHANNEL, "Intervalometer", NotificationManager.IMPORTANCE_LOW))
+                  val stop = PendingIntent.getBroadcast(this, 0,
+                      Intent(ACTION_STOP).setPackage(packageName), PendingIntent.FLAG_IMMUTABLE)
+                  val n = Notification.Builder(this, CHANNEL)
+                      .setSmallIcon(android.R.drawable.ic_menu_camera)
+                      .setContentTitle("Intervalometer running")
+                      .setContentText("Taps: $taps" + if (total > 0) " / $total" else "")
+                      .setOngoing(true)
+                      .addAction(Notification.Action.Builder(null, "Stop", stop).build())
+                      .build()
+                  nm.notify(1, n)
+              }
+          
+              /** Taps the shutter. Returns false if the camera app isn't in front. */
+              private fun tap(fx: Float, fy: Float): Boolean {
+                  val root = rootInActiveWindow ?: return false
+                  if (root.packageName == packageName) return false
+                  val dm = resources.displayMetrics
+                  var x = fx * dm.widthPixels
+                  var y = fy * dm.heightPixels
+                  findShutter(root)?.let {
+                      val r = Rect(); it.getBoundsInScreen(r)
+                      x = r.exactCenterX(); y = r.exactCenterY()
+                  }
+                  val p = Path().apply { moveTo(x, y) }
+                  val g = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(p, 0, 60)).build()
+                  return dispatchGesture(g, null, null)
+              }
+          
+              private fun findShutter(n: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+                  val d = n.contentDescription?.toString()?.lowercase() ?: ""
+                  val id = n.viewIdResourceName?.lowercase() ?: ""
+                  if (n.isVisibleToUser && ("shutter" in id || "shutter" in d || "take photo" in d || "take picture" in d))
+                      return n
+                  for (i in 0 until n.childCount) {
+                      val c = n.getChild(i) ?: continue
+                      findShutter(c)?.let { return it }
+                  }
+                  return null
+              }
+          }
+          
+          EOF_SRC
+          mkdir -p $(dirname app/src/main/java/com/example/intervalometer/MainActivity.kt)
+          cat > app/src/main/java/com/example/intervalometer/MainActivity.kt <<'EOF_SRC'
+          package com.example.intervalometer
+          
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.MediaStore
+          import android.provider.Settings
+          import android.text.InputType
+          import android.view.View
+          import android.widget.*
+          
+          class MainActivity : Activity() {
+              private fun field(root: LinearLayout, label: String, def: String): EditText {
+                  root.addView(TextView(this).apply { text = label; setPadding(0, 24, 0, 0) })
+                  return EditText(this).apply {
+                      setText(def); inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                  }.also { root.addView(it) }
+              }
+          
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL; setPadding(48, 48, 48, 48); fitsSystemWindows = true
+                  }
+                  root.addView(TextView(this).apply { text = "Intervalometer"; textSize = 26f })
+                  root.addView(TextView(this).apply {
+                      text = "Uses your phone's own camera app. Turn on the 'Intervalometer' accessibility service first."
+                      setPadding(0, 16, 0, 16)
+                  })
+                  root.addView(Button(this).apply {
+                      text = "1. Enable accessibility service"
+                      setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  })
+                  val interval = field(root, "Interval (seconds)", "5")
+                  val total = field(root, "Number of shots (0 = until stopped)", "0")
+                  val delay = field(root, "Start delay (seconds)", "6")
+                  val fx = field(root, "Shutter X position (% from left) - fallback only", "50")
+                  val fy = field(root, "Shutter Y position (% from top) - fallback only", "88")
+                  root.addView(Button(this).apply {
+                      text = "2. Open camera and start"
+                      setOnClickListener {
+                          val s = IntervalService.instance
+                          if (s == null) {
+                              Toast.makeText(context, "Enable the service first", Toast.LENGTH_LONG).show()
+                              startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                              return@setOnClickListener
+                          }
+                          fun d(e: EditText, x: Double) = e.text.toString().toDoubleOrNull() ?: x
+                          s.startRun(
+                              (d(interval, 5.0).coerceAtLeast(1.0) * 1000).toLong(),
+                              d(total, 0.0).toInt(),
+                              (d(delay, 6.0) * 1000).toLong(),
+                              (d(fx, 50.0) / 100).toFloat(), (d(fy, 88.0) / 100).toFloat())
+                          startActivity(Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
+                              .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                      }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "Stop"
+                      setOnClickListener { IntervalService.instance?.stopRun() }
+                  })
+                  setContentView(ScrollView(this).apply { addView(root) })
+              }
+          }
+          
+          private val View.context get() = getContext()
+          
+          EOF_SRC
+          mkdir -p $(dirname app/src/main/res/values/strings.xml)
+          cat > app/src/main/res/values/strings.xml <<'EOF_SRC'
+          <resources>
+              <string name="svc_desc">Taps the shutter button of your camera app at the interval you set. It does not read or store anything.</string>
+          </resources>
+          
+          EOF_SRC
+          mkdir -p $(dirname app/src/main/res/xml/accessibility_config.xml)
+          cat > app/src/main/res/xml/accessibility_config.xml <<'EOF_SRC'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagReportViewIds"
+              android:canPerformGestures="true"
+              android:canRetrieveWindowContent="true"
+              android:description="@string/svc_desc"
+              android:notificationTimeout="100" />
+          
+          EOF_SRC
+          mkdir -p $(dirname build.gradle.kts)
+          cat > build.gradle.kts <<'EOF_SRC'
+          plugins {
+              id("com.android.application") version "8.9.1" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          
+          EOF_SRC
+          mkdir -p $(dirname gradle.properties)
+          cat > gradle.properties <<'EOF_SRC'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          
+          EOF_SRC
+          mkdir -p $(dirname settings.gradle.kts)
+          cat > settings.gradle.kts <<'EOF_SRC'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Intervalometer"
+          include(":app")
+          
+          EOF_SRC
+      - name: Install SDK platform
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0"
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: intervalometer-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
